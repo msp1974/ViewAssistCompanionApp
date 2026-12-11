@@ -181,13 +181,10 @@ abstract class WyomingTCPServer(private val context: Context, val deviceManager:
                                 }
                                 Timber.d("Client disconnected: $clientId.  Total: ${clients.size}")
 
-                                if (clientId == satellite?.clientId) {
-                                    satellite?.clientId = ""
-                                }
+                                satellite?.disconnect(clientId)
 
                                 if (clients.isEmpty()) {
                                     Timber.d("No clients connected")
-                                    satellite?.clientId = ""
                                     disconnectionMonitor()
                                 }
                                 updateStatus()
@@ -306,7 +303,7 @@ abstract class WyomingTCPServer(private val context: Context, val deviceManager:
                     var processed = false
                     while (retryCount > 0) {
                         if (satellite != null && satellite?.state != SatelliteState.STOPPED) {
-                            satellite?.processMessage(packet)
+                            satellite?.processMessage(clientId, packet)
                             processed = true
                             break
                         } else {

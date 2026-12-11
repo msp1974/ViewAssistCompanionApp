@@ -9,7 +9,6 @@ import com.msp1974.vacompanion.wyoming.WyomingEvent
 import com.msp1974.vacompanion.wyoming.WyomingPacket
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
@@ -20,6 +19,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.boolean
@@ -86,7 +86,10 @@ abstract class SatelliteAudioPipeline(
     val pipelineId: Long,
     val mediaManager: SatelliteMediaManager,
     // The shared microphone stream - subscribed to only while this pipeline is listening.
-    val microphone: Flow<ShortArray>,
+    microphone: Flow<ShortArray>,
+    private val pipelineStartMode: PipelineStartMode,
+    private val wakeWordAudio: WakeWordAudio? = null,
+    releaseMicrophone: () -> Unit = {},
 ): IAudioPipeline {
 
     companion object {
@@ -96,14 +99,23 @@ abstract class SatelliteAudioPipeline(
     private val json = Json { ignoreUnknownKeys = true }
     private var pipelineRunning = CompletableDeferred<PipelineEndReason>()
     private var audioInMessageQueue = Channel<WyomingPacket>(capacity = 1000)
-    private var micJob: Job? = null
     private val audioDSP = AudioDSP()
+    private val mic = PipelineMicrophone(
+        scope, microphone, negotiated = wakeWordAudio != null,
+        waitsForRun = pipelineStartMode == PipelineStartMode.WAKE_WORD_DETECTED ||
+            pipelineStartMode == PipelineStartMode.CONTINUE_CONVERSATION,
+        release = releaseMicrophone,
+        sendFrame = { sendMessage(buildAudioPacketMessage(audioDSP.shortArrayToByteBuffer(it))) },
+        onFrameSent = {
+            if (config.diagnosticsEnabled) onAudioLevel(audioDSP.audioLevel(audioDSP.normaliseAudioBuffer(it)))
+        },
+        onInputLost = { stop() },
+    )
     private var lastRequestTranscript = ""
     private var result: PipelineEndReason = PipelineEndReason.NONE
     private var shouldContinueConversation = config.continueConversation
     var stageStartTime: Long = System.currentTimeMillis()
-    var pipelineStartMode: PipelineStartMode = PipelineStartMode.WAKE_WORD_DETECTED
-    var pipelineStage = PipelineStage.INIT
+    @Volatile var pipelineStage = PipelineStage.INIT
         set(value) {
             // Only allow increasing statuses
             if (value.ordinal > pipelineStage.ordinal) {
@@ -114,54 +126,39 @@ abstract class SatelliteAudioPipeline(
             }
         }
 
+    internal val isNegotiatedWake get() = wakeWordAudio != null
+
     val isListening
         get() = pipelineStage == PipelineStage.LISTENING || pipelineStage == PipelineStage.VOICE_STARTED
 
     // Stages only ever increase, so the microphone is subscribed to once on entering LISTENING
     // and released for good as soon as the pipeline moves past VOICE_STARTED (or ends).
     private fun updateMicSubscription(stage: PipelineStage) {
-        if (stage == PipelineStage.LISTENING && micJob == null) {
-            Timber.d("Pipeline [$pipelineId] subscribing to microphone")
-            micJob = scope.launch(Dispatchers.Default) {
-                microphone.collect { frame ->
-                    sendMessage(buildAudioPacketMessage(audioDSP.shortArrayToByteBuffer(frame)))
-                    if (config.diagnosticsEnabled) {
-                        onAudioLevel(audioDSP.audioLevel(audioDSP.normaliseAudioBuffer(frame)))
-                    }
-                }
-            }
+        if (stage == PipelineStage.LISTENING) {
+            mic.start()
         } else if (stage.ordinal > PipelineStage.VOICE_STARTED.ordinal) {
-            if (micJob != null) Timber.d("Pipeline [$pipelineId] unsubscribing from microphone at stage $stage")
-            micJob?.cancel()
-            micJob = null
+            mic.close()
         }
     }
 
     private val isContinuation
         get() = pipelineStartMode == PipelineStartMode.CONTINUE_CONVERSATION
 
-    fun run(startStage: PipelineStartMode = PipelineStartMode.WAKE_WORD_DETECTED) {
+    fun run() {
         scope.launch {
-            start(startStage)
+            start()
         }
     }
 
-    fun watchDogTimer() {
-        scope.launch {
-            try {
-                withTimeout(20.seconds) {
-                    while (pipelineStage != PipelineStage.STREAMING_TTS) {
-                        if (hasExceededTimeInStage()) {
-                            stop(PipelineEndReason.TIMED_OUT)
-                            break
-                        }
-                        delay(200.milliseconds)
-                    }
-                }
-            } catch (_: Exception) {
-                stop(PipelineEndReason.TIMED_OUT)
+    private suspend fun watchDogTimer() {
+        val timedOut = withTimeoutOrNull(20.seconds) {
+            while (pipelineStage != PipelineStage.STREAMING_TTS) {
+                if (hasExceededTimeInStage()) return@withTimeoutOrNull true
+                delay(200.milliseconds)
             }
-        }
+            false
+        } ?: true
+        if (timedOut) stop(PipelineEndReason.TIMED_OUT)
     }
 
     fun hasExceededTimeInStage(): Boolean {
@@ -176,26 +173,34 @@ abstract class SatelliteAudioPipeline(
         }
     }
 
-    suspend fun start(startMode: PipelineStartMode) {
-        pipelineStartMode = startMode
+    private suspend fun start() {
         val job = scope.launch(Dispatchers.Default) {
             try {
                 pipelineStage = PipelineStage.STARTING
 
                 mediaManager.voicePlayer.start()
                 scope.launch { audioInMessageHandler() }
-                watchDogTimer()
+                launch { watchDogTimer() }
                 pipelineStage = PipelineStage.STARTED
 
                 Timber.d("Starting listening pipeline at stage $pipelineStartMode: [$pipelineId]")
 
                 when(pipelineStartMode) {
                     PipelineStartMode.WAKE_WORD_DETECTED -> {
-                        sendMessage(buildDetectionMessage())
-                        sendMessage(buildRunPipelineMessage(pipelineStartMode))
+                        mic.sendRun(
+                            sendPackets = {
+                                sendMessage(buildDetectionMessage())
+                                sendMessage(buildRunPipelineMessage(pipelineStartMode))
+                            },
+                            // HA can require the wake PCM before it emits Transcribe.
+                            listen = { pipelineStage = PipelineStage.LISTENING },
+                        )
                     }
                     PipelineStartMode.CONTINUE_CONVERSATION -> {
-                        sendMessage(buildRunPipelineMessage(pipelineStartMode))
+                        mic.sendRun(
+                            sendPackets = { sendMessage(buildRunPipelineMessage(pipelineStartMode)) },
+                            listen = { pipelineStage = PipelineStage.LISTENING },
+                        )
                     }
                     PipelineStartMode.START_STREAM_TTS -> {
                         shouldContinueConversation = false
@@ -221,7 +226,7 @@ abstract class SatelliteAudioPipeline(
                     Timber.d("$msg [$pipelineId]")
                     mediaManager.voicePlayer.stop()
                     pipelineStage = PipelineStage.ENDED
-                    onFinish(result, shouldContinueConversation)
+                    onFinish(result, shouldContinueConversation && mic.allowsContinuation)
                 }
             }
         }
@@ -231,6 +236,7 @@ abstract class SatelliteAudioPipeline(
     }
 
     fun stop(endReason: PipelineEndReason = PipelineEndReason.FORCE_STOPPED) {
+        mic.close()
         if (pipelineStage != PipelineStage.ENDED) sendMessage(buildAudioStopMessage())
         shouldContinueConversation = false
         pipelineRunning.complete(endReason)
@@ -284,7 +290,11 @@ abstract class SatelliteAudioPipeline(
     }
 
     internal fun handleTranscribe() {
-        pipelineStage = PipelineStage.LISTENING
+        mic.transcribe { pipelineStage = PipelineStage.LISTENING }
+        if (isNegotiatedWake && pipelineStage == PipelineStage.LISTENING) {
+            // The command's silence timeout starts when HA accepts the wake word.
+            stageStartTime = System.currentTimeMillis()
+        }
     }
 
     internal fun handleVoiceStarted() {
@@ -395,6 +405,7 @@ abstract class SatelliteAudioPipeline(
         if (pipelineStage == PipelineStage.AWAITING_TTS || pipelineStage == PipelineStage.STREAMING_TTS) {
             Timber.d("Pipeline ended but TTS is in stage $pipelineStage. Waiting for TTS audio to complete")
         } else {
+            mic.close()
             pipelineRunning.complete(PipelineEndReason.END_OF_PIPELINE)
         }
     }
@@ -408,6 +419,7 @@ abstract class SatelliteAudioPipeline(
 
         val isDuplicateWakeUp = code == "duplicate_wake_up_detected"
 
+        mic.close()
         if (isDuplicateWakeUp) {
             Timber.d("Speech-to-text cancelled to avoid duplicate wake-up. Handled gracefully.")
             pipelineRunning.complete(PipelineEndReason.DUPLICATE_WAKEUP)
@@ -430,7 +442,7 @@ abstract class SatelliteAudioPipeline(
         val detectionPacket = WyomingPacket(
             "detection",
             buildJsonObject {
-                put("name", config.wakeWord)
+                put("name", wakeWordAudio?.phrase ?: config.wakeWord)
                 put("timestamp", isoNow())
                 put("speaker", "")
             },
@@ -449,6 +461,12 @@ abstract class SatelliteAudioPipeline(
                 put("start_stage", if (startStage == PipelineStartMode.WAKE_WORD_DETECTED || startStage == PipelineStartMode.CONTINUE_CONVERSATION) "asr" else "tts")
                 put("end_stage", "tts")
                 put("restart_on_end", false)
+                if (startStage == PipelineStartMode.WAKE_WORD_DETECTED && wakeWordAudio != null) {
+                    putJsonObject("wake_word_audio") {
+                        put("phrase", wakeWordAudio.phrase)
+                        put("boundary_samples", wakeWordAudio.boundarySamples)
+                    }
+                }
                 putJsonObject("snd_format") {
                     put("rate", config.sampleRate)
                     put("width", config.audioWidth)
